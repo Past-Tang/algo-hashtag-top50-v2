@@ -31,7 +31,6 @@ _LOW_VM = (
     0, 1, 1,
 )
 _SCAN_TAGS = _sre.compile(b"#[A-Za-z0-9_]++", 256, list(_TAG_VM), 0, {}, (None,)).findall
-_SCAN_LOW = _sre.compile(b"#[a-z0-9_]++", 256, list(_LOW_VM), 0, {}, (None,)).findall
 
 
 def _resolve_dir(str_key: str, raw_key: bytes, fallback: str) -> str:
@@ -89,23 +88,17 @@ def _count_hashtags(blob: bytes) -> tuple[dict[bytes, int], object, object]:
     hits = None
 
     if total_len <= step:
-        if total_len >= 4096 and blob.count(35, 0, 4096) >= 128:
-            low_buf = blob.lower()
-            hits = _SCAN_LOW(low_buf)
-            if hits:
-                ce(freq, hits)
-            return freq, hits, low_buf
         hits = scan_mix(blob)
         if hits:
             ce(freq, map(to_low, hits))
         return freq, hits, None
 
-    # Adaptive 16 KB density probe: wall-to-wall hashtag streams (>=240 '#' per 16 KB) avoid
-    # double PyBytesObject allocation via one SIMD lower() + L2-windowed _SCAN_LOW; prose/posts
-    # streams (<240 '#' per 16 KB) skip full-buffer lower() completely via L2-windowed _SCAN_TAGS!
-    if blob.count(35, 0, 16384) >= 240:
+    # Wall-to-wall hashtag dumps (>=850 '#' per 16 KB, >1 '#' per 19 bytes) compile _SCAN_LOW once
+    # and run one SIMD lower() + L2-windowed scan; posts/prose/non-ASCII (<850 '#' per 16 KB) skip
+    # full-buffer lower() completely via zero-copy L2-windowed _SCAN_TAGS!
+    if blob.count(35, 0, 16384) >= 850:
         low_buf = blob.lower()
-        scan_low = _SCAN_LOW
+        scan_low = _sre.compile(b"#[a-z0-9_]++", 256, list(_LOW_VM), 0, {}, (None,)).findall
         win = 131072
         pos = 0
         while pos < total_len:
