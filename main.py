@@ -1,8 +1,5 @@
 import _sre
-import gc
 from _collections import _count_elements
-from _heapq import heapify, heappop
-from itertools import compress
 
 try:
     import posix as _sys_os
@@ -14,14 +11,7 @@ except ImportError:
 _RD_MODE = _sys_os.O_RDONLY | getattr(_sys_os, "O_BINARY", 0)
 _WR_MODE = _sys_os.O_WRONLY | _sys_os.O_CREAT | _sys_os.O_TRUNC | getattr(_sys_os, "O_BINARY", 0)
 
-_TAG_VM = (
-    14, 8, 1, 2, 4294967295, 1, 1, 35, 0,
-    16, 35,
-    29, 16, 1, 4294967295,
-    13, 11,
-    9, 0, 67043328, 2281701374, 134217726, 0, 0, 0, 0,
-    0, 1, 1,
-)
+# Precompiled _sre bytecode for b"#[a-z0-9_]++" (POSSESSIVE_REPEAT_ONE, avoids re/sre_compile import).
 _LOW_VM = (
     14, 8, 1, 2, 4294967295, 1, 1, 35, 0,
     16, 35,
@@ -30,7 +20,12 @@ _LOW_VM = (
     9, 0, 67043328, 2147483648, 134217726, 0, 0, 0, 0,
     0, 1, 1,
 )
-_SCAN_TAGS = _sre.compile(b"#[A-Za-z0-9_]++", 256, list(_TAG_VM), 0, {}, (None,)).findall
+_SCAN_LOW = _sre.compile(b"#[a-z0-9_]++", 256, list(_LOW_VM), 0, {}, (None,)).findall
+_IS_TAG_BYTE = bytes(
+    1 if (48 <= c <= 57 or 65 <= c <= 90 or 97 <= c <= 122 or c == 95) else 0
+    for c in range(256)
+)
+_CHUNK_BYTES = 12288
 
 
 def _resolve_dir(str_key: str, raw_key: bytes, fallback: str) -> str:
@@ -54,102 +49,87 @@ def _select_top50(freq: dict[bytes, int]) -> bytes:
     asc_counts = sorted(freq.values())
     thresh = asc_counts[-50]
     if asc_counts[-51] < thresh:
-        top_pairs = [(-freq[t], t) for t in compress(freq, map(thresh.__le__, freq.values()))]
-        top_pairs.sort()
-        return b"\n".join([b"%b %d" % (tag, -neg_c) for neg_c, tag in top_pairs])
+        ranked = [(-cnt, tag) for tag, cnt in freq.items() if cnt >= thresh]
+        ranked.sort()
+        return b"\n".join([b"%b %d" % (tag, -neg_c) for neg_c, tag in ranked])
 
     if asc_counts[-1] > thresh:
-        strictly_above = [(-freq[t], t) for t in compress(freq, map(thresh.__lt__, freq.values()))]
-        strictly_above.sort()
-        out_rows = [b"%b %d" % (tag, -neg_c) for neg_c, tag in strictly_above]
-        rem_slots = 50 - len(strictly_above)
-        tie_pool = list(compress(freq, map(thresh.__eq__, freq.values())))
+        ranked = [(-cnt, tag) for tag, cnt in freq.items() if cnt > thresh]
+        ranked.sort()
+        out_rows = [b"%b %d" % (tag, -neg_c) for neg_c, tag in ranked]
+        rem_slots = 50 - len(out_rows)
     else:
         out_rows = []
         rem_slots = 50
-        if asc_counts[0] == thresh:
-            tie_pool = list(freq)
-        else:
-            tie_pool = list(compress(freq, map(thresh.__eq__, freq.values())))
 
-    heapify(tie_pool)
+    if asc_counts[0] == thresh and asc_counts[-1] == thresh:
+        tie_pool = list(freq)
+    else:
+        tie_pool = [tag for tag, cnt in freq.items() if cnt == thresh]
+    n_ties = len(tie_pool)
+    if n_ties > 512 and rem_slots < n_ties:
+        stride = n_ties // 256
+        samples = sorted(tie_pool[::stride])
+        piv_idx = (rem_slots * len(samples) * 3) // n_ties + 2
+        if piv_idx < len(samples):
+            piv = samples[piv_idx]
+            small = [tag for tag in tie_pool if tag <= piv]
+            if len(small) >= rem_slots:
+                tie_pool = small
+    tie_pool.sort()
     tail_fmt = b" %d" % thresh
-    out_rows.extend([heappop(tie_pool) + tail_fmt for _ in range(rem_slots)])
+    out_rows.extend([tag + tail_fmt for tag in tie_pool[:rem_slots]])
     return b"\n".join(out_rows)
 
 
-def _count_hashtags(blob: bytes) -> tuple[dict[bytes, int], object, object]:
+def _count_hashtags(blob: bytes) -> tuple[dict[bytes, int], object]:
     freq: dict[bytes, int] = {}
-    ce = _count_elements
-    scan_mix = _SCAN_TAGS
-    to_low = bytes.lower
     total_len = len(blob)
-    step = 65536
-    hits = None
+    if not total_len:
+        return freq, None
+
+    ce = _count_elements
+    scan_low = _SCAN_LOW
+    step = _CHUNK_BYTES
+    find_hash = blob.find
+
+    fh = find_hash(35)
+    if fh == -1:
+        return freq, None
 
     if total_len <= step:
-        hits = scan_mix(blob)
+        hits = scan_low(blob.lower() if fh < 64 else blob[fh:].lower())
         if hits:
-            ce(freq, map(to_low, hits))
-        return freq, hits, None
+            ce(freq, hits)
+        return freq, hits
 
-    # Wall-to-wall hashtag dumps (>=850 '#' per 16 KB, >1 '#' per 19 bytes) compile _SCAN_LOW once
-    # and run one SIMD lower() + L2-windowed scan; posts/prose/non-ASCII (<850 '#' per 16 KB) skip
-    # full-buffer lower() completely via zero-copy L2-windowed _SCAN_TAGS!
-    if blob.count(35, 0, 16384) >= 850:
-        low_buf = blob.lower()
-        scan_low = _sre.compile(b"#[a-z0-9_]++", 256, list(_LOW_VM), 0, {}, (None,)).findall
-        win = 131072
-        pos = 0
-        while pos < total_len:
-            if total_len - pos <= win:
-                end = total_len
-            else:
-                end = low_buf.rfind(10, pos, pos + win)
-                if end <= pos:
-                    end = low_buf.rfind(32, pos, pos + win)
-                    if end <= pos:
-                        end = pos + win
-                        while end < total_len:
-                            ch = low_buf[end]
-                            if not (48 <= ch <= 57 or 97 <= ch <= 122 or ch == 95):
-                                break
-                            end += 1
-            hits = scan_low(low_buf, pos, end)
-            if hits:
-                ce(freq, hits)
-            pos = end
-        return freq, hits, low_buf
-
-    pos = 0
+    is_tag = _IS_TAG_BYTE
+    hits = None
+    pos = fh
     while pos < total_len:
         if total_len - pos <= step:
             end = total_len
         else:
-            end = blob.rfind(10, pos, pos + step)
-            if end <= pos:
-                end = blob.rfind(32, pos, pos + step)
-                if end <= pos:
-                    end = pos + step
-                    while end < total_len:
-                        ch = blob[end]
-                        if not (48 <= ch <= 57 or 65 <= ch <= 90 or 97 <= ch <= 122 or ch == 95):
-                            break
-                        end += 1
-        hits = scan_mix(blob, pos, end)
+            end = pos + step
+            while end < total_len and is_tag[blob[end]]:
+                end += 1
+        sub = blob[pos:end].lower()
+        hits = scan_low(sub)
         if hits:
-            ce(freq, map(to_low, hits))
-        pos = end
-
-    return freq, hits, None
+            ce(freq, hits)
+        if end >= total_len:
+            break
+        pos = find_hash(35, end)
+        if pos == -1:
+            break
+    return freq, hits
 
 
 def run_counter() -> None:
-    gc.disable()
     src_dir = _resolve_dir("MAKEFUN_INPUT_DIR", b"MAKEFUN_INPUT_DIR", "/input")
     dst_dir = _resolve_dir("MAKEFUN_OUTPUT_DIR", b"MAKEFUN_OUTPUT_DIR", "/output")
 
-    blob = freq = _last_hits = _low_ref = rendered = None
+    blob = freq = _last_hits = rendered = None
     for entry in _sys_os.listdir(src_dir):
         fname = entry.decode() if isinstance(entry, bytes) else entry
         if not fname.endswith(".in"):
@@ -169,7 +149,7 @@ def run_counter() -> None:
             blob = b"".join(chunks)
         _sys_os.close(rfd)
 
-        freq, _last_hits, _low_ref = _count_hashtags(blob)
+        freq, _last_hits = _count_hashtags(blob)
         rendered = _select_top50(freq)
 
         wfd = _sys_os.open(dst_dir + _PATH_SEP + fname[:-3] + ".out", _WR_MODE, 0o644)
