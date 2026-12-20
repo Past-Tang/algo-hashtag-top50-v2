@@ -20,12 +20,16 @@ _LOW_VM = (
     9, 0, 67043328, 2147483648, 134217726, 0, 0, 0, 0,
     0, 1, 1,
 )
+_NON_VM = (
+    14, 15, 4, 1, 1, 21, 9, 0, 67043328, 2147483648, 134217726, 0, 0, 0, 0, 0,
+    13, 12, 21, 9, 0, 67043328, 2147483648, 134217726, 0, 0, 0, 0, 0, 1,
+)
 _SCAN_LOW = _sre.compile(b"#[a-z0-9_]++", 256, list(_LOW_VM), 0, {}, (None,)).findall
-_IS_TAG_BYTE = bytes(
-    1 if (48 <= c <= 57 or 65 <= c <= 90 or 97 <= c <= 122 or c == 95) else 0
+_IS_LOW_BYTE = bytes(
+    1 if (48 <= c <= 57 or 97 <= c <= 122 or c == 95) else 0
     for c in range(256)
 )
-_CHUNK_BYTES = 12288
+_CHUNK_BYTES = 32768
 
 
 def _resolve_dir(str_key: str, raw_key: bytes, fallback: str) -> str:
@@ -82,39 +86,54 @@ def _select_top50(freq: dict[bytes, int]) -> bytes:
     return b"\n".join(out_rows)
 
 
-def _count_hashtags(blob: bytes) -> tuple[dict[bytes, int], object]:
+def _count_hashtags(blob: bytes) -> tuple[dict[bytes, int], object, object]:
     freq: dict[bytes, int] = {}
-    total_len = len(blob)
-    if not total_len:
-        return freq, None
+    if not blob:
+        return freq, None, None
+
+    fh = blob.find(35)
+    if fh == -1:
+        return freq, None, None
 
     ce = _count_elements
     scan_low = _SCAN_LOW
     step = _CHUNK_BYTES
-    find_hash = blob.find
-
-    fh = find_hash(35)
-    if fh == -1:
-        return freq, None
+    low_buf = blob.lower() if fh < 64 else blob[fh:].lower()
+    total_len = len(low_buf)
 
     if total_len <= step:
-        hits = scan_low(blob.lower() if fh < 64 else blob[fh:].lower())
+        hits = scan_low(low_buf)
         if hits:
             ce(freq, hits)
-        return freq, hits
+        return freq, hits, low_buf
 
-    is_tag = _IS_TAG_BYTE
+    is_low = _IS_LOW_BYTE
+    find_hash = low_buf.find
+    find_non = None
     hits = None
-    pos = fh
+    pos = 0
     while pos < total_len:
         if total_len - pos <= step:
             end = total_len
         else:
             end = pos + step
-            while end < total_len and is_tag[blob[end]]:
-                end += 1
-        sub = blob[pos:end].lower()
-        hits = scan_low(sub)
+            if is_low[low_buf[end]]:
+                k = end + 1
+                lim = end + 32
+                if lim > total_len:
+                    lim = total_len
+                while k < lim and is_low[low_buf[k]]:
+                    k += 1
+                if k == lim and k < total_len:
+                    if find_non is None:
+                        find_non = _sre.compile(
+                            b"[^a-z0-9_]", 256, list(_NON_VM), 0, {}, (None,)
+                        ).search
+                    m = find_non(low_buf, k)
+                    end = m.start() if m else total_len
+                else:
+                    end = k
+        hits = scan_low(low_buf, pos, end)
         if hits:
             ce(freq, hits)
         if end >= total_len:
@@ -122,14 +141,14 @@ def _count_hashtags(blob: bytes) -> tuple[dict[bytes, int], object]:
         pos = find_hash(35, end)
         if pos == -1:
             break
-    return freq, hits
+    return freq, hits, low_buf
 
 
 def run_counter() -> None:
     src_dir = _resolve_dir("MAKEFUN_INPUT_DIR", b"MAKEFUN_INPUT_DIR", "/input")
     dst_dir = _resolve_dir("MAKEFUN_OUTPUT_DIR", b"MAKEFUN_OUTPUT_DIR", "/output")
 
-    blob = freq = _last_hits = rendered = None
+    blob = freq = _last_hits = _low_ref = rendered = None
     for entry in _sys_os.listdir(src_dir):
         fname = entry.decode() if isinstance(entry, bytes) else entry
         if not fname.endswith(".in"):
@@ -149,7 +168,7 @@ def run_counter() -> None:
             blob = b"".join(chunks)
         _sys_os.close(rfd)
 
-        freq, _last_hits = _count_hashtags(blob)
+        freq, _last_hits, _low_ref = _count_hashtags(blob)
         rendered = _select_top50(freq)
 
         wfd = _sys_os.open(dst_dir + _PATH_SEP + fname[:-3] + ".out", _WR_MODE, 0o644)
